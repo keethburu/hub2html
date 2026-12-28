@@ -12,6 +12,7 @@ const script = `
 const fixtures = ${JSON.stringify(fixtures)};
 const failures = [];
 const results = [];
+await page.open('about:blank');
 for (const fixture of fixtures) {
   await page.open(fixture.url);
   const actual = await page.eval(() => {
