@@ -378,20 +378,23 @@
   <xsl:function name="hub2htm:is-note-scope" as="xs:boolean">
     <xsl:param name="element" as="element()"/>
     <xsl:sequence select="
-      $element/self::dbk:chapter
-      or $element/self::dbk:appendix
-      or $element/self::dbk:preface
-      or $element/self::dbk:acknowledgements
-      or $element/self::dbk:colophon
-      or $element/self::dbk:partintro
-      or ($element/self::dbk:section
-          and not($element/ancestor::*[self::dbk:chapter
-                                       or self::dbk:appendix
-                                       or self::dbk:preface
-                                       or self::dbk:acknowledgements
-                                       or self::dbk:colophon
-                                       or self::dbk:partintro
-                                       or self::dbk:section]))"/>
+      exists($element/parent::*)
+      and (
+        $element/self::dbk:chapter
+        or $element/self::dbk:appendix
+        or $element/self::dbk:preface
+        or $element/self::dbk:acknowledgements
+        or $element/self::dbk:colophon
+        or $element/self::dbk:partintro
+        or ($element/self::dbk:section
+            and not($element/ancestor::*[self::dbk:chapter
+                                         or self::dbk:appendix
+                                         or self::dbk:preface
+                                         or self::dbk:acknowledgements
+                                         or self::dbk:colophon
+                                         or self::dbk:partintro
+                                         or self::dbk:section]))
+      )"/>
   </xsl:function>
 
   <xsl:function name="hub2htm:note-scope" as="element()?">
