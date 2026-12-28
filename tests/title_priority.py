@@ -79,8 +79,13 @@ class TitlePriority(unittest.TestCase):
         executable: PyXsltExecutable | None = None,
         *,
         language: str | None = "en",
+        params: dict[str, str] | None = None,
     ) -> ET.Element:
-        executable = executable if executable is not None else self.fixed
+        if executable is None:
+            executable = self.fixed.clone() if params else self.fixed
+        if params:
+            for name, value in params.items():
+                executable.set_parameter(name, self.processor.make_string_value(value))
         executable.set_global_context_item(
             xdm_item=self.processor.parse_xml(xml_text=hub(content, language=language))
         )
@@ -435,6 +440,177 @@ class TitlePriority(unittest.TestCase):
         )
         assert author is not None
         self.assertEqual("".join(author.itertext()), "Ada Lovelace")
+
+    # Original synthetic note-layout fixtures, dedicated to the public domain under CC0-1.0.
+    def test_notes_default_mode_unchanged(self) -> None:
+        source = (
+            '<chapter><info><title>Chapter One</title></info>'
+            '<para>Alpha<footnote xml:id="fn-1"><para>'
+            '<phrase role="hub:identifier">1</phrase> First footnote.</para></footnote>'
+            ' and <footnote role="endnote" xml:id="en-1"><para>'
+            '<phrase role="hub:identifier">i</phrase> First endnote.</para></footnote>.</para>'
+            '</chapter>'
+        )
+        output = self.convert(source)
+        self.assertEqual(output.findall(f'.//{{{HTML}}}div[@class="BC_footnotes"]'), [])
+        endnotes = output.findall(f'.//{{{HTML}}}div[@class="BC_endnotes"]')
+        self.assertEqual(len(endnotes), 1)
+        heading = endnotes[0].find(f'{{{HTML}}}h1')
+        assert heading is not None
+        self.assertEqual(heading.text, "Endnoten")
+        self.assertEqual(len(endnotes[0].findall(f'.//{{{HTML}}}dt')), 2)
+
+    def test_per_note_kind_chapter_footnotes_and_doc_endnotes(self) -> None:
+        source = (
+            '<chapter><info><title>Chapter One</title></info>'
+            '<section><title>Sub One</title>'
+            '<para>Alpha<footnote xml:id="fn-1"><para>'
+            '<phrase role="hub:identifier">1</phrase> Note one.</para></footnote>'
+            ' ref <link linkend="fn-1"><phrase>1</phrase></link>'
+            ' end<footnote role="endnote" xml:id="en-1"><para>'
+            '<phrase role="hub:identifier">i</phrase> End one.</para></footnote>'
+            ' ref <link linkend="en-1"><phrase>i</phrase></link>.</para>'
+            '</section></chapter>'
+            '<chapter><info><title>Chapter Two</title></info>'
+            '<para>Beta<footnote xml:id="fn-2"><para>'
+            '<phrase role="hub:identifier">2</phrase> Note two.</para></footnote>'
+            ' end<footnote role="endnote" xml:id="en-2"><para>'
+            '<phrase role="hub:identifier">ii</phrase> End two.</para></footnote>.</para>'
+            '</chapter>'
+        )
+        output = self.convert(source, params={"per-note-kind": "yes"})
+        body = output.find(f'{{{HTML}}}body')
+        assert body is not None
+        children = list(body)
+        chapter_indices = [
+            i for i, el in enumerate(children)
+            if (el.tag == f'{{{HTML}}}h1' or el.find(f'{{{HTML}}}h1') is not None)
+            and "".join(el.itertext()).strip().startswith("Chapter ")
+        ]
+        sub_indices = [
+            i for i, el in enumerate(children)
+            if el.tag == f'{{{HTML}}}h1' and "".join(el.itertext()).strip() == "Sub One"
+        ]
+        fn_indices = [i for i, el in enumerate(children) if el.tag == f'{{{HTML}}}div' and el.get('class') == 'BC_footnotes']
+        en_indices = [i for i, el in enumerate(children) if el.tag == f'{{{HTML}}}div' and el.get('class') == 'BC_endnotes']
+        self.assertEqual(len(chapter_indices), 2)
+        self.assertEqual(len(sub_indices), 1)
+        self.assertEqual(len(fn_indices), 2)
+        self.assertEqual(len(en_indices), 1)
+        # Chapter 1 footnotes appear after its nested section and before Chapter 2; Chapter 2 footnotes before document endnotes.
+        self.assertTrue(chapter_indices[0] < sub_indices[0] < fn_indices[0] < chapter_indices[1] < fn_indices[1] < en_indices[0])
+        # Headingless separator with accessible region labels, no hardcoded German heading.
+        self.assertNotIn("Endnoten", "".join(body.itertext()))
+        fn_div_1 = children[fn_indices[0]]
+        self.assertEqual(fn_div_1.get("role"), "region")
+        self.assertEqual(fn_div_1.get("aria-label"), "Footnotes")
+        self.assertIsNotNone(fn_div_1.find(f'{{{HTML}}}hr'))
+        self.assertEqual(fn_div_1.findall(f'{{{HTML}}}h1') + fn_div_1.findall(f'{{{HTML}}}h2'), [])
+        en_div = children[en_indices[0]]
+        self.assertEqual(en_div.get("role"), "region")
+        self.assertEqual(en_div.get("aria-label"), "Endnotes")
+        self.assertIsNotNone(en_div.find(f'{{{HTML}}}hr'))
+        self.assertEqual(
+            [dt.get("id") for dt in fn_div_1.findall(f'.//{{{HTML}}}dt')],
+            ["fn-1"],
+        )
+        self.assertEqual(
+            [dt.get("id") for dt in en_div.findall(f'.//{{{HTML}}}dt')],
+            ["en-1", "en-2"],
+        )
+        # Primary callouts and repeated links both target the preserved note IDs.
+        hrefs = [a.get("href") for a in body.findall(f'.//{{{HTML}}}a')]
+        self.assertGreaterEqual(hrefs.count("#fn-1"), 2)
+        self.assertGreaterEqual(hrefs.count("#en-1"), 2)
+        # Backlinks point to callout spans and dd carries no invalid ARIA role.
+        callout_ids = {el.get("id") for el in body.findall(f'.//{{{HTML}}}span[@id]')}
+        for dt in body.findall(f'.//{{{HTML}}}dt'):
+            back = dt.find(f'{{{HTML}}}a')
+            assert back is not None
+            self.assertIn(back.get("href", "").removeprefix("#"), callout_ids)
+        for dd in body.findall(f'.//{{{HTML}}}dd'):
+            self.assertIsNone(dd.get("role"))
+            self.assertFalse(any("hub2htm" in k for k in dd.attrib))
+        fn1_dd = fn_div_1.find(f'.//{{{HTML}}}dd[@class="footnote-text"]')
+        assert fn1_dd is not None
+        self.assertEqual("".join(fn1_dd.itertext()).strip(), "Note one.")
+
+    def test_per_note_kind_unchaptered_footnotes_before_endnotes(self) -> None:
+        source = (
+            '<para>Solo<footnote xml:id="u-fn"><para>'
+            '<phrase role="hub:identifier">1</phrase> Solo fn.</para></footnote>'
+            ' and <footnote role="endnote" xml:id="u-en"><para>'
+            '<phrase role="hub:identifier">i</phrase> Solo en.</para></footnote>.</para>'
+        )
+        output = self.convert(source, params={"per-note-kind": "yes"})
+        body = output.find(f'{{{HTML}}}body')
+        assert body is not None
+        classes = [el.get("class") for el in body if el.tag == f'{{{HTML}}}div']
+        self.assertEqual(classes, ["BC_footnotes", "BC_endnotes"])
+        self.assertNotIn("Endnoten", "".join(body.itertext()))
+
+    def test_per_note_kind_section_endnotes_and_optional_headings(self) -> None:
+        source = (
+            '<chapter><info><title>Part A</title></info>'
+            '<para>Text<footnote><para><phrase role="hub:identifier">1</phrase> Fn A.</para></footnote>'
+            '<footnote role="endnote"><para><phrase role="hub:identifier">i</phrase> En A.</para></footnote>.</para>'
+            '</chapter>'
+            '<chapter><info><title>Part B</title></info>'
+            '<para>Text<footnote role="endnote"><para><phrase role="hub:identifier">i</phrase> En B.</para></footnote>.</para>'
+            '</chapter>'
+        )
+        output = self.convert(
+            source,
+            params={
+                "per-note-kind": "yes",
+                "endnote-placement": "sectEnd",
+                "headline-footnotes": "Footnotes",
+                "headline-endnotes": "Notes",
+            },
+        )
+        body = output.find(f'{{{HTML}}}body')
+        assert body is not None
+        sequence = []
+        for el in body:
+            if el.tag == f'{{{HTML}}}h1' or el.find(f'{{{HTML}}}h1') is not None:
+                sequence.append(("h1", ""))
+            elif el.tag == f'{{{HTML}}}div' and el.get('class') in ('BC_footnotes', 'BC_endnotes'):
+                sequence.append(("div", el.get('class', '')))
+        self.assertEqual(
+            sequence,
+            [
+                ("h1", ""),
+                ("div", "BC_footnotes"),
+                ("div", "BC_endnotes"),
+                ("h1", ""),
+                ("div", "BC_endnotes"),
+            ],
+        )
+        fn_head = body.find(f'.//{{{HTML}}}div[@class="BC_footnotes"]/{{{HTML}}}h2')
+        en_head = body.find(f'.//{{{HTML}}}div[@class="BC_endnotes"]/{{{HTML}}}h2')
+        assert fn_head is not None and en_head is not None
+        self.assertEqual(fn_head.text, "Footnotes")
+        self.assertEqual(en_head.text, "Notes")
+
+    def test_per_note_kind_html5_sections_and_identifier_fallback(self) -> None:
+        source = (
+            '<chapter><info><title>HTML5 Chapter</title></info>'
+            '<para>Plain<footnote><para>Unnumbered fn.</para></footnote>'
+            '<footnote role="endnote"><para>Unnumbered en.</para></footnote>.</para>'
+            '</chapter>'
+        )
+        output = self.convert(
+            source,
+            params={"per-note-kind": "yes", "target": "HTML5"},
+        )
+        section = output.find(f'.//{{{HTML}}}section[@class="chapter"]')
+        assert section is not None
+        fn_div = section.find(f'{{{HTML}}}div[@class="BC_footnotes"]')
+        assert fn_div is not None
+        self.assertEqual("".join(fn_div.find(f'.//{{{HTML}}}dt/{{{HTML}}}a').itertext()).strip(), "1")
+        en_div = output.find(f'.//{{{HTML}}}body/{{{HTML}}}div[@class="BC_endnotes"]')
+        assert en_div is not None
+        self.assertEqual("".join(en_div.find(f'.//{{{HTML}}}dt/{{{HTML}}}a').itertext()).strip(), "1")
 
     def test_cooked_bibliography_preserves_nested_name_punctuation(self) -> None:
         executable = self.fixed.clone()

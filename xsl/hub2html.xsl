@@ -121,7 +121,12 @@
   <xsl:variable name="toc-level" select="3" as="xs:integer"/>
   
   <xsl:variable name="headline-index" select="'Stichwortverzeichnis'" as="xs:string"/>
-  <xsl:param name="headline-endnotes" select="'Endnoten'" as="xs:string"/>
+  <xsl:param name="per-note-kind" select="'no'" as="xs:string"/>
+  <xsl:param name="endnote-placement" select="'docEnd'" as="xs:string"/>
+  <xsl:param name="headline-footnotes" select="''" as="xs:string"/>
+  <xsl:param name="headline-endnotes" select="if ($per-note-kind eq 'yes') then '' else 'Endnoten'" as="xs:string"/>
+  <xsl:param name="footnotes-aria-label" select="'Footnotes'" as="xs:string"/>
+  <xsl:param name="endnotes-aria-label" select="'Endnotes'" as="xs:string"/>
   <xsl:param name="section-class-level1" select="/*/dbk:*[name() = ('chapter', 'section')][1]/dbk:title/@role" as="xs:string?"/>
   <xsl:param name="section-class-level2" select="/*/dbk:*[name() = ('chapter', 'section')][1]/dbk:section[1]/dbk:title/@role" as="xs:string?"/>
 
@@ -370,15 +375,65 @@
     </xsl:element>
   </xsl:template>
   
+  <xsl:function name="hub2htm:is-note-scope" as="xs:boolean">
+    <xsl:param name="element" as="element()"/>
+    <xsl:sequence select="
+      $element/self::dbk:chapter
+      or $element/self::dbk:appendix
+      or $element/self::dbk:preface
+      or $element/self::dbk:acknowledgements
+      or $element/self::dbk:colophon
+      or $element/self::dbk:partintro
+      or ($element/self::dbk:section
+          and not($element/ancestor::*[self::dbk:chapter
+                                       or self::dbk:appendix
+                                       or self::dbk:preface
+                                       or self::dbk:acknowledgements
+                                       or self::dbk:colophon
+                                       or self::dbk:partintro
+                                       or self::dbk:section]))"/>
+  </xsl:function>
+
+  <xsl:function name="hub2htm:note-scope" as="element()?">
+    <xsl:param name="note" as="element(dbk:footnote)"/>
+    <xsl:sequence select="($note/ancestor::*[hub2htm:is-note-scope(.)])[1]"/>
+  </xsl:function>
+
+  <xsl:template match="dbk:footnote[$per-note-kind eq 'yes']" mode="hub2htm-default">
+    <xsl:variable name="scope" as="element()?" select="hub2htm:note-scope(.)"/>
+    <xsl:copy copy-namespaces="no">
+      <xsl:attribute name="hub2htm:note-kind" select="if (@role eq 'endnote') then 'endnote' else 'footnote'"/>
+      <xsl:if test="exists($scope)">
+        <xsl:attribute name="hub2htm:scope-id" select="generate-id($scope)"/>
+      </xsl:if>
+      <xsl:call-template name="css:content"/>
+    </xsl:copy>
+  </xsl:template>
+
+  <xsl:template name="emit-note-slots">
+    <xsl:if test="$per-note-kind eq 'yes' and hub2htm:is-note-scope(.)">
+      <xsl:variable name="scope" as="element()" select="."/>
+      <xsl:if test="exists(.//dbk:footnote[not(@role eq 'endnote')][hub2htm:note-scope(.) is $scope])">
+        <hub2htm:note-slot kind="footnote" scope="{generate-id($scope)}"/>
+      </xsl:if>
+      <xsl:if test="$endnote-placement eq 'sectEnd'
+                    and exists(.//dbk:footnote[@role eq 'endnote'][hub2htm:note-scope(.) is $scope])">
+        <hub2htm:note-slot kind="endnote" scope="{generate-id($scope)}"/>
+      </xsl:if>
+    </xsl:if>
+  </xsl:template>
+
   <xsl:template name="create-section">
     <xsl:choose>
       <xsl:when test="$target = 'HTML5'">
         <section class="{string-join((local-name()[not(. = 'section')], @role), ' ')}">
-          <xsl:apply-templates select="node() except dbk:info" mode="#current"/>      
+          <xsl:apply-templates select="node() except dbk:info" mode="#current"/>
+          <xsl:call-template name="emit-note-slots"/>
         </section>
       </xsl:when>
       <xsl:otherwise>
         <xsl:apply-templates select="node() except dbk:info" mode="#current"/>
+        <xsl:call-template name="emit-note-slots"/>
       </xsl:otherwise>
     </xsl:choose>
   </xsl:template>
@@ -1135,23 +1190,89 @@
         * MODE hub2htm-references
         * -->
   
+  <xsl:function name="hub2htm:note-kind" as="xs:string">
+    <xsl:param name="note" as="element(dbk:footnote)"/>
+    <xsl:sequence select="if (($note/@hub2htm:note-kind, $note/@role)[1] eq 'endnote') then 'endnote' else 'footnote'"/>
+  </xsl:function>
+
+  <xsl:function name="hub2htm:note-target-id" as="xs:string">
+    <xsl:param name="note" as="element(dbk:footnote)"/>
+    <xsl:sequence select="
+      if (normalize-space($note/@xml:id) ne '')
+      then string($note/@xml:id)
+      else concat(if (hub2htm:note-kind($note) eq 'endnote') then 'en-' else 'fn-note-', generate-id($note))"/>
+  </xsl:function>
+
+  <xsl:function name="hub2htm:note-callout-id" as="xs:string">
+    <xsl:param name="note" as="element(dbk:footnote)"/>
+    <xsl:sequence select="concat(if (hub2htm:note-kind($note) eq 'endnote') then 'enref-' else 'fn-', generate-id($note))"/>
+  </xsl:function>
+
+  <xsl:template name="hub2htm:note-label">
+    <xsl:param name="note" as="element(dbk:footnote)" select="."/>
+    <xsl:variable name="identifier" select="$note//html:span[descendant::text()][@class eq 'hub_identifier']"/>
+    <xsl:choose>
+      <xsl:when test="matches($note, '^\s*$')">
+        <xsl:apply-templates select="($note//@srcpath)[1]" mode="#current"/>
+        <xsl:text>&#xa0;</xsl:text>
+      </xsl:when>
+      <xsl:when test="exists($identifier)">
+        <xsl:copy-of select="$identifier"/>
+      </xsl:when>
+      <xsl:otherwise>
+        <xsl:variable name="kind" select="hub2htm:note-kind($note)"/>
+        <xsl:value-of select="count($note/preceding::dbk:footnote[hub2htm:note-kind(.) eq $kind]) + 1"/>
+      </xsl:otherwise>
+    </xsl:choose>
+  </xsl:template>
+
   <xsl:template match="dbk:footnote" mode="hub2htm-references">
-      <span class="footnote" id="fn-{generate-id()}">
-        <sup class="footnote">
-          <a href="#en-{generate-id()}">
-            <!--<xsl:number level="any"/>-->
-            <xsl:choose>
-              <xsl:when test="matches(., '^\s*$')">
-                <xsl:apply-templates select="(.//@srcpath)[1]" mode="#current"/>
-                <xsl:text>&#xa0;</xsl:text>
-              </xsl:when>
-              <xsl:otherwise>
-              	<xsl:copy-of select=".//html:span[descendant::text()][@class eq 'hub_identifier']"/>
-              </xsl:otherwise>
-            </xsl:choose>
-          </a>
-        </sup>
-      </span>
+    <xsl:choose>
+      <xsl:when test="$per-note-kind eq 'yes'">
+        <xsl:variable name="kind" select="hub2htm:note-kind(.)"/>
+        <span class="{$kind}" id="{hub2htm:note-callout-id(.)}">
+          <sup class="{$kind}">
+            <a href="#{hub2htm:note-target-id(.)}">
+              <xsl:call-template name="hub2htm:note-label"/>
+            </a>
+          </sup>
+        </span>
+      </xsl:when>
+      <xsl:otherwise>
+        <span class="footnote" id="fn-{generate-id()}">
+          <sup class="footnote">
+            <a href="#en-{generate-id()}">
+              <!--<xsl:number level="any"/>-->
+              <xsl:choose>
+                <xsl:when test="matches(., '^\s*$')">
+                  <xsl:apply-templates select="(.//@srcpath)[1]" mode="#current"/>
+                  <xsl:text>&#xa0;</xsl:text>
+                </xsl:when>
+                <xsl:otherwise>
+                	<xsl:copy-of select=".//html:span[descendant::text()][@class eq 'hub_identifier']"/>
+                </xsl:otherwise>
+              </xsl:choose>
+            </a>
+          </sup>
+        </span>
+      </xsl:otherwise>
+    </xsl:choose>
+  </xsl:template>
+
+  <xsl:template match="hub2htm:note-slot" mode="hub2htm-references">
+    <xsl:variable name="kind" as="xs:string" select="string(@kind)"/>
+    <xsl:variable name="scope" as="xs:string" select="string(@scope)"/>
+    <xsl:variable name="notes" as="element(dbk:footnote)*"
+      select="root(.)//dbk:footnote[hub2htm:note-kind(.) eq $kind][@hub2htm:scope-id eq $scope]"/>
+    <xsl:if test="exists($notes)">
+      <xsl:call-template name="render-note-section">
+        <xsl:with-param name="kind" select="$kind"/>
+        <xsl:with-param name="notes" select="$notes"/>
+        <xsl:with-param name="heading" select="if ($kind eq 'endnote') then $headline-endnotes else $headline-footnotes"/>
+        <xsl:with-param name="aria-label" select="if ($kind eq 'endnote') then $endnotes-aria-label else $footnotes-aria-label"/>
+        <xsl:with-param name="heading-level" select="'h2'"/>
+      </xsl:call-template>
+    </xsl:if>
   </xsl:template>
   
   <xsl:template match="dbk:footnote//html:span[@class eq 'hub_identifier']" mode="hub2htm-references"/>
@@ -1177,10 +1298,38 @@
       </xsl:if>
       <!-- process content -->
       <xsl:apply-templates mode="#current"/>
-      <!-- endnotes -->
-      <xsl:if test="//dbk:footnote">
-        <xsl:call-template name="generate-endnotes"/>
-      </xsl:if>
+      <!-- endnotes / per-note-kind document-end sections -->
+      <xsl:choose>
+        <xsl:when test="$per-note-kind eq 'yes'">
+          <xsl:variable name="unscoped-footnotes" as="element(dbk:footnote)*"
+            select="//dbk:footnote[hub2htm:note-kind(.) eq 'footnote'][not(@hub2htm:scope-id)]"/>
+          <xsl:if test="exists($unscoped-footnotes)">
+            <xsl:call-template name="render-note-section">
+              <xsl:with-param name="kind" select="'footnote'"/>
+              <xsl:with-param name="notes" select="$unscoped-footnotes"/>
+              <xsl:with-param name="heading" select="$headline-footnotes"/>
+              <xsl:with-param name="aria-label" select="$footnotes-aria-label"/>
+              <xsl:with-param name="heading-level" select="'h1'"/>
+            </xsl:call-template>
+          </xsl:if>
+          <xsl:variable name="doc-endnotes" as="element(dbk:footnote)*"
+            select="if ($endnote-placement eq 'sectEnd')
+                    then //dbk:footnote[hub2htm:note-kind(.) eq 'endnote'][not(@hub2htm:scope-id)]
+                    else //dbk:footnote[hub2htm:note-kind(.) eq 'endnote']"/>
+          <xsl:if test="exists($doc-endnotes)">
+            <xsl:call-template name="render-note-section">
+              <xsl:with-param name="kind" select="'endnote'"/>
+              <xsl:with-param name="notes" select="$doc-endnotes"/>
+              <xsl:with-param name="heading" select="$headline-endnotes"/>
+              <xsl:with-param name="aria-label" select="$endnotes-aria-label"/>
+              <xsl:with-param name="heading-level" select="'h1'"/>
+            </xsl:call-template>
+          </xsl:if>
+        </xsl:when>
+        <xsl:when test="//dbk:footnote">
+          <xsl:call-template name="generate-endnotes"/>
+        </xsl:when>
+      </xsl:choose>
       <!-- index -->
       <xsl:if test="$generate-index eq 'yes' and //dbk:indexterm[not(@role = 'hub:not-placed-on-page')]">
         <xsl:call-template name="generate-index"/>
@@ -1307,6 +1456,48 @@
     </div>
   </xsl:template>
   
+  <xsl:template name="render-note-section">
+    <xsl:param name="kind" as="xs:string"/>
+    <xsl:param name="notes" as="element(dbk:footnote)*"/>
+    <xsl:param name="heading" as="xs:string"/>
+    <xsl:param name="aria-label" as="xs:string"/>
+    <xsl:param name="heading-level" as="xs:string" select="'h1'"/>
+    <xsl:variable name="section-class" as="xs:string" select="if ($kind eq 'endnote') then 'BC_endnotes' else 'BC_footnotes'"/>
+    <xsl:variable name="list-class" as="xs:string" select="if ($kind eq 'endnote') then 'endnote-list' else 'footnote-list'"/>
+    <xsl:variable name="head-class" as="xs:string"
+      select="normalize-space(string-join((if ($heading-level eq 'h1') then $section-class-level1 else $section-class-level2, concat($kind, 's-head')), ' '))"/>
+    <div class="{$section-class}" role="region">
+      <xsl:choose>
+        <xsl:when test="$heading ne ''">
+          <xsl:attribute name="aria-label" select="$heading"/>
+          <xsl:element name="{$heading-level}">
+            <xsl:attribute name="title" select="$heading"/>
+            <xsl:attribute name="class" select="$head-class"/>
+            <xsl:value-of select="$heading"/>
+          </xsl:element>
+        </xsl:when>
+        <xsl:otherwise>
+          <xsl:attribute name="aria-label" select="$aria-label"/>
+          <hr class="notes-separator {$kind}s-separator"/>
+        </xsl:otherwise>
+      </xsl:choose>
+      <dl class="{$list-class}">
+        <xsl:for-each select="$notes">
+          <dt id="{hub2htm:note-target-id(.)}" class="{$kind}">
+            <a href="#{hub2htm:note-callout-id(.)}">
+              <xsl:call-template name="hub2htm:note-label"/>
+            </a>
+          </dt>
+          <dd class="{$kind}-text">
+            <xsl:apply-templates
+              select="node()[not(@class eq 'hub_identifier')] | @*[not(self::attribute(role) or self::attribute(class) or self::attribute(xml:id) or namespace-uri() = 'http://transpect.io/hub2htm')]"
+              mode="#current"/>
+          </dd>
+        </xsl:for-each>
+      </dl>
+    </div>
+  </xsl:template>
+
   <xsl:template name="generate-endnotes">
     <div class="BC_endnotes">
       <xsl:if test="$headline-endnotes ne ''">
@@ -1364,7 +1555,7 @@
   
     <xsl:template match="@xml:id" mode="hub2htm-remove-ns"/> 
 	
-	  <xsl:template match="@idml2xml:layer" mode="hub2htm-remove-ns"/> 
+	  <xsl:template match="@idml2xml:layer | @hub2htm:*" mode="hub2htm-remove-ns"/> 
   
 <!-- just a stub (don’t know what the mode should be doing, yet it has to be used in the stylesheet because
       it is invoked in the xpl -->
