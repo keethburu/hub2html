@@ -2,13 +2,10 @@
 <xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
   xmlns:xs="http://www.w3.org/2001/XMLSchema"
   xmlns:css="http://www.w3.org/1996/css"
-  xmlns:functx="http://www.functx.com" 
   xmlns:hub2htm="http://transpect.io/hub2htm" 
-  exclude-result-prefixes="xs functx css hub2htm"
+  exclude-result-prefixes="xs css hub2htm"
   version="2.0">
   
-  <xsl:import href="http://www.functx.com/XML_Elements_and_Attributes/XML_Document_Structure/path-to-node-with-pos.xsl"/>
-
   <xsl:key name="css:rule" match="css:rule" use="@name"/>
   
   <!-- Whether css:font-style="italic" in a named rule should wrap content in  <italic> 
@@ -201,16 +198,6 @@
     <xsl:param name="context" as="element(*)?"/>
     <xsl:sequence select="$css:underline-elt-name"/>
   </xsl:template>--><!-- not permitted in xhtml -->
-  
-
-  <xsl:template match="*" mode="css:unhandled" >
-    <xsl:message select="string-join((name(), concat('/', functx:path-to-node-with-pos(.)), substring(normalize-space(.),1,40)), '  ')" /> 
-    <xsl:apply-templates select="@*" mode="#current" />
-  </xsl:template>
-  
-  <xsl:template match="@*" mode="css:unhandled" >
-    <xsl:message select="concat('  ', name(), '=', ., '  ', concat('/', functx:path-to-node-with-pos(.)))" /> 
-  </xsl:template>
   
   <!-- This template should be called as in:
     <xsl:template match="css:rule" mode="mymode">
