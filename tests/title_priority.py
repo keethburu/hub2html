@@ -44,27 +44,44 @@ class TitlePriority(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temp.cleanup)
-        catalog = Path(cls.temp.name) / "catalog.xml"
         deps = OPTIONS.xslt_util.resolve().as_uri() + "/"
-        catalog.write_text(
+        fixed_catalog = Path(cls.temp.name) / "catalog-fixed.xml"
+        absent_functx = (Path(cls.temp.name) / "absent-functx").resolve().as_uri() + "/"
+        fixed_catalog.write_text(
             '<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">'
             '<rewriteURI uriStartString="http://transpect.io/xslt-util/" '
             f'rewritePrefix={quoteattr(deps)}/>'
             '<rewriteURI uriStartString="http://www.functx.com/" '
-            f'rewritePrefix={quoteattr(deps + "functx/")}/></catalog>',
+            f'rewritePrefix={quoteattr(absent_functx)}/></catalog>',
             encoding="utf-8",
         )
         cls.processor = PySaxonProcessor(license=False)
         cls.addClassCleanup(cls.processor.__exit__, None, None, None)
-        cls.processor.set_catalog_files([str(catalog)])
-        cls.fixed = cls.compile(OPTIONS.source_root)
-        cls.baseline = cls.compile(OPTIONS.baseline_root) if OPTIONS.baseline_root else None
+        cls.processor.set_catalog_files([str(fixed_catalog)])
+        cls.fixed = cls.compile(OPTIONS.source_root, cls.processor)
+        cls.baseline_processor = None
+        cls.baseline = None
+        if OPTIONS.baseline_root:
+            baseline_catalog = Path(cls.temp.name) / "catalog-baseline.xml"
+            baseline_catalog.write_text(
+                '<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">'
+                '<rewriteURI uriStartString="http://transpect.io/xslt-util/" '
+                f'rewritePrefix={quoteattr(deps)}/>'
+                '<rewriteURI uriStartString="http://www.functx.com/" '
+                f'rewritePrefix={quoteattr(deps + "functx/")}/></catalog>',
+                encoding="utf-8",
+            )
+            cls.baseline_processor = PySaxonProcessor(license=False)
+            cls.addClassCleanup(cls.baseline_processor.__exit__, None, None, None)
+            cls.baseline_processor.set_catalog_files([str(baseline_catalog)])
+            cls.baseline = cls.compile(OPTIONS.baseline_root, cls.baseline_processor)
 
     @classmethod
-    def compile(cls, root):
+    def compile(cls, root, processor=None):
         # Fail on an ambiguous rule instead of accepting Saxon's recovery choice.
         # This changes no match patterns, priorities, or conversion templates.
-        return cls.processor.new_xslt30_processor().compile_stylesheet(
+        active_processor = processor if processor is not None else cls.processor
+        return active_processor.new_xslt30_processor().compile_stylesheet(
             stylesheet_text=(
                 '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="3.0">'
                 f'<xsl:import href={quoteattr((root / "xsl/hub2html.xsl").resolve().as_uri())}/>'
@@ -81,8 +98,13 @@ class TitlePriority(unittest.TestCase):
         language: str | None = "en",
     ) -> ET.Element:
         executable = executable if executable is not None else self.fixed
+        active_processor = (
+            self.baseline_processor
+            if self.baseline is not None and executable is self.baseline
+            else self.processor
+        )
         executable.set_global_context_item(
-            xdm_item=self.processor.parse_xml(xml_text=hub(content, language=language))
+            xdm_item=active_processor.parse_xml(xml_text=hub(content, language=language))
         )
         return ET.fromstring(executable.call_template_returning_string("main"))
 
@@ -471,6 +493,134 @@ class TitlePriority(unittest.TestCase):
         # Establish that the baseline compiles and converts unrelated cases.
         output = self.convert('', self.baseline)
         self.assertEqual(output.find(f'{{{HTML}}}head/{{{HTML}}}title').text, 'Document metadata')
+
+    def test_css_atts2wrap_has_no_path_helper_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            trimmed_deps = tmp_path / "xslt-util"
+            trimmed_deps.mkdir()
+            for child in OPTIONS.xslt_util.resolve().iterdir():
+                if child.name != "functx":
+                    (trimmed_deps / child.name).symlink_to(child)
+            catalog = tmp_path / "no-functx-catalog.xml"
+            catalog.write_text(
+                '<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">'
+                '<rewriteURI uriStartString="http://transpect.io/xslt-util/" '
+                f'rewritePrefix={quoteattr(trimmed_deps.as_uri() + "/")}/>'
+                '<rewriteURI uriStartString="http://www.functx.com/" '
+                f'rewritePrefix={quoteattr((tmp_path / "absent-functx").as_uri() + "/")}/>'
+                "</catalog>",
+                encoding="utf-8",
+            )
+            with PySaxonProcessor(license=False) as proc:
+                proc.set_catalog_files([str(catalog)])
+                compiler = proc.new_xslt30_processor()
+                css_wrap = OPTIONS.source_root / "xsl/css-atts2wrap.xsl"
+                compiler.compile_stylesheet(stylesheet_file=str(css_wrap))
+                hub2html = compiler.compile_stylesheet(
+                    stylesheet_file=str(OPTIONS.source_root / "xsl/hub2html.xsl")
+                )
+                hub2html.set_global_context_item(
+                    xdm_item=proc.parse_xml(
+                        xml_text=hub(
+                            f'<para xmlns:css="{CSS}">'
+                            '<phrase css:font-style="italic" css:font-weight="bold" css:color="#123456">'
+                            "Styled</phrase></para>"
+                        )
+                    )
+                )
+                output = ET.fromstring(hub2html.call_template_returning_string("main"))
+                italic = output.find(f".//{{{HTML}}}i")
+                bold = output.find(f".//{{{HTML}}}b")
+                self.assertIsNotNone(italic)
+                self.assertIsNotNone(bold)
+                self.assertEqual("".join(italic.itertext()), "Styled")
+                styled_nodes = [
+                    el for el in output.iter() if "color: #123456" in el.get("style", "")
+                ]
+                self.assertTrue(styled_nodes)
+                if OPTIONS.baseline_root:
+                    with self.assertRaises(PySaxonApiError):
+                        compiler.compile_stylesheet(
+                            stylesheet_file=str(OPTIONS.baseline_root / "xsl/css-atts2wrap.xsl")
+                        )
+
+    def test_spanning_cals_table_preserves_four_column_thirteen_cell_grid(self) -> None:
+        table_xml = (
+            '<informaltable><tgroup cols="4">'
+            '<colspec colnum="1" colname="c1" colwidth="75pt"/>'
+            '<colspec colnum="2" colname="c2" colwidth="75pt"/>'
+            '<colspec colnum="3" colname="c3" colwidth="75pt"/>'
+            '<colspec colnum="4" colname="c4" colwidth="75pt"/>'
+            "<thead><row>"
+            '<entry namest="c1" nameend="c2"><para>HeadWide</para></entry>'
+            '<entry colname="c3"><para>HeadThree</para></entry>'
+            '<entry colname="c4"><para>HeadFour</para></entry>'
+            "</row></thead>"
+            "<tbody>"
+            "<row>"
+            '<entry colname="c1" morerows="1"><para>Tall</para></entry>'
+            '<entry colname="c2"><para>Plain</para></entry>'
+            '<entry namest="c3" nameend="c4" morerows="1"><para>Block</para></entry>'
+            "</row>"
+            '<row><entry colname="c2"><para>Middle</para></entry></row>'
+            "<row>"
+            '<entry colname="c1"><para>Left</para></entry>'
+            '<entry colname="c2" morerows="1"><para>Deep</para></entry>'
+            '<entry colname="c3"><para>Third</para></entry>'
+            '<entry colname="c4"><para>Fourth</para></entry>'
+            "</row>"
+            "<row>"
+            '<entry colname="c1"><para>Last</para></entry>'
+            '<entry namest="c3" nameend="c4"><para>Wide</para></entry>'
+            "</row>"
+            "</tbody></tgroup></informaltable>"
+        )
+        output = self.convert(table_xml)
+        table = output.find(f".//{{{HTML}}}table")
+        self.assertIsNotNone(table)
+        rows = table.findall(f".//{{{HTML}}}tr")
+        self.assertEqual(len(rows), 5)
+        cells = [
+            cell
+            for row in rows
+            for cell in row
+            if cell.tag in (f"{{{HTML}}}th", f"{{{HTML}}}td")
+        ]
+        texts = ["".join(cell.itertext()).strip() for cell in cells]
+        expected_texts = [
+            "HeadWide", "HeadThree", "HeadFour",
+            "Tall", "Plain", "Block",
+            "Middle",
+            "Left", "Deep", "Third", "Fourth",
+            "Last", "Wide",
+        ]
+        self.assertEqual(texts, expected_texts)
+        self.assertTrue(all(texts))
+        grid: list[list[str | None]] = [[None] * 4 for _ in range(5)]
+        for r, row in enumerate(rows):
+            col = 0
+            for cell in row:
+                if cell.tag not in (f"{{{HTML}}}th", f"{{{HTML}}}td"):
+                    continue
+                while col < 4 and grid[r][col] is not None:
+                    col += 1
+                colspan = int(cell.get("colspan", "1"))
+                rowspan = int(cell.get("rowspan", "1"))
+                self.assertLessEqual(col + colspan, 4)
+                self.assertLessEqual(r + rowspan, 5)
+                label = "".join(cell.itertext()).strip()
+                for rr in range(r, r + rowspan):
+                    for cc in range(col, col + colspan):
+                        self.assertIsNone(grid[rr][cc])
+                        grid[rr][cc] = label
+                col += colspan
+        self.assertTrue(all(slot is not None for row in grid for slot in row))
+        self.assertEqual(grid[0], ["HeadWide", "HeadWide", "HeadThree", "HeadFour"])
+        self.assertEqual(grid[1], ["Tall", "Plain", "Block", "Block"])
+        self.assertEqual(grid[2], ["Tall", "Middle", "Block", "Block"])
+        self.assertEqual(grid[3], ["Left", "Deep", "Third", "Fourth"])
+        self.assertEqual(grid[4], ["Last", "Deep", "Wide", "Wide"])
 
     def test_browser_spacing_fixtures(self) -> None:
         """Generate real converter output; browser_spacing.mjs checks its layout."""

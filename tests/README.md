@@ -32,6 +32,12 @@ The styled-name transformation check verifies that CSS declarations and named
 Hub rules do not change the structural separators. Browser checks own the
 visibility and whitespace expectations.
 
+`xsl/css-atts2wrap.xsl` and `xsl/hub2html.xsl` are also compiled against a
+catalog without `http://www.functx.com/` or `functx/` to verify that the
+unused `path-to-node-with-pos.xsl` helper import is absent, and a synthetic
+4-column, 13-cell spanning CALS table checks exact cell count, text order,
+spans, and 5x4 grid occupancy in XHTML output.
+
 ### Real browser assertions
 
 Export the additional browser fixtures with the same Saxon-HE runner, then
